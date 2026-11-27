@@ -94,6 +94,9 @@ class Generator:
         # an earlier stretch over at least NGRAM_MIN tokens, verified in the longer T_verify mode when the engine has one
         self.ngram_n = int(env("NGRAM", "3"))
         self.ngram_min = int(env("NGRAM_MIN", "6"))
+        # MTP drafts per step (TSUGUMI_MTP_DEPTH, default T_dec - 1 = 3): deeper chains (one MTP run per draft) are
+        # verified in the T_verify mode, so up to T_verify - 1
+        self.mtp_depth = int(env("MTP_DEPTH", str(self.k)))
         self.convs = []
         self.cur = None
         self.tick = 0
@@ -302,12 +305,13 @@ class Generator:
                     prop = prop[:next(j for j, t in enumerate(prop) if t >= eng.n_embed)]
                 if prop and m >= self.ngram_min:
                     return prop + [prop[-1]] * (kl - len(prop)), (TV or eng.T_dec), "ngram"
+            depth = min(self.mtp_depth, kl) if TV else k
             ds = [d1]
-            for j in range(1, k):
+            for j in range(1, depth):
                 am = eng.mtp.run([ds[-1]], q, [row if j == 1 else 0])
                 ds.append(am[0])
                 q += 1
-            return ds, eng.T_dec, "mtp"
+            return ds, (TV if depth > k else eng.T_dec), "mtp"
 
         drafts, Tm, kind = plan(d, p + 1, last_rows - 1)
         while True:
@@ -332,6 +336,9 @@ class Generator:
                 if kind == "ngram":
                     stats["ngram_steps"] += 1
                     stats["ngram_accepted"] += n
+                if kind == "mtp":  # accepted MTP drafts per step: hist[n] (n of len(drafts))
+                    h = stats.setdefault("mtp_hist", [0] * 16)
+                    h[n] += 1
             # committed to the main state: cur + drafts[:n]
             self.processed += [cur] + drafts[:n]
             stop = False
