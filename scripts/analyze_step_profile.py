@@ -29,6 +29,8 @@ for a, b in zip(rows, rows[1:]):
     cur.append(b)
 segs.append(cur)
 main, mtp = segs[-2], segs[-1]
+if len(segs) > 2 and len(segs[-3]) < 5:  # the step's first op(s) can be split off by a host-side pause
+    main = segs[-3] + main
 
 # split into layers at the 40-core LayerNorms: [in_norm .. ) mixer, [post_norm .. ) MLP
 norms = [i for i, r in enumerate(main) if r["name"] == "LayerNorm" and r["cores"] == 40]
