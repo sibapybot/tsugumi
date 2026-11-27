@@ -29,7 +29,7 @@ PROMPTS = [
 
 
 def main():
-    depths = [int(x) for x in (sys.argv[1] if len(sys.argv) > 1 else "3,4,5,6,7").split(",")]
+    depths = [x if x == "auto" else int(x) for x in (sys.argv[1] if len(sys.argv) > 1 else "3,4,5,6,7").split(",")]
     max_new = int(sys.argv[2]) if len(sys.argv) > 2 else 256
     n_prompts = int(sys.argv[3]) if len(sys.argv) > 3 else 8
     tok = AutoTokenizer.from_pretrained(MODEL)
@@ -50,8 +50,9 @@ def main():
         print(f"{'depth':>5} {'tok/step':>8} {'decode tok/s':>12} {'ms/step':>8}  accepted drafts per step "
               f"(share of steps: 0, 1, 2, ...)   same output as depth {depths[0]}", flush=True)
         for depth in depths:
-            gen.mtp_depth = depth
-            outs, steps, toks, t_dec, hist = [], 0, 0, 0.0, [0] * 16
+            gen.mtp_depth_auto = depth == "auto"
+            gen.mtp_depth = gen.k if depth == "auto" else depth
+            outs, steps, toks, t_dec, hist, dsum = [], 0, 0, 0.0, [0] * 16, 0
             per_prompt = []
             for ids in prompts:
                 gen.reset()
@@ -70,14 +71,15 @@ def main():
                 t_dec += dt
                 for i, v in enumerate(st.get("mtp_hist", [])):
                     hist[i] += v
+                dsum += st.get("mtp_depth_sum", 0)
                 per_prompt.append((len(out) - 1) / dt)
             if ref is None:
                 ref = outs
             same = sum(a == b for a, b in zip(outs, ref))
             n = sum(hist)
-            share = ", ".join(f"{100 * h / n:.0f}" for h in hist[:depth + 1])
-            print(f"{depth:5d} {toks / steps:8.2f} {toks / t_dec:12.1f} {t_dec / steps * 1e3:8.1f}  [{share}] %   "
-                  f"{same}/{len(outs)}", flush=True)
+            share = ", ".join(f"{100 * h / n:.0f}" for h in hist[:(gen.mtp_depth_max if depth == "auto" else depth) + 1])
+            print(f"{str(depth):>5} {toks / steps:8.2f} {toks / t_dec:12.1f} {t_dec / steps * 1e3:8.1f}  [{share}] %   "
+                  f"{same}/{len(outs)}   mean drafts {dsum / max(n, 1):.2f}", flush=True)
             print("      per prompt tok/s: " + " ".join(f"{v:.1f}" for v in per_prompt), flush=True)
     finally:
         ttnn.close_device(dev)

@@ -96,7 +96,12 @@ class Generator:
         self.ngram_min = int(env("NGRAM_MIN", "6"))
         # MTP drafts per step (TSUGUMI_MTP_DEPTH, default T_dec - 1 = 3): deeper chains (one MTP run per draft) are
         # verified in the T_verify mode, so up to T_verify - 1
-        self.mtp_depth = int(env("MTP_DEPTH", str(self.k)))
+        # "auto": adapt the depth per step (see _generate: deeper after a fully accepted chain, back to 3 after an early
+        # miss), between 3 and TSUGUMI_MTP_DEPTH_MAX (default 7)
+        d = env("MTP_DEPTH", str(self.k))
+        self.mtp_depth_auto = d == "auto"
+        self.mtp_depth = self.k if self.mtp_depth_auto else int(d)
+        self.mtp_depth_max = int(env("MTP_DEPTH_MAX", "7"))
         self.convs = []
         self.cur = None
         self.tick = 0
@@ -287,6 +292,8 @@ class Generator:
 
         TV = eng.T_verify
         kl = (TV or eng.T_dec) - 1  # drafts in an n-gram step
+        ad = dict(d=self.mtp_depth)  # current MTP depth (adapted when mtp_depth_auto)
+        d_max = min(self.mtp_depth_max, kl) if TV else k
 
         def plan(d1, q, row):
             """Drafts for the next step and how to verify them: forced tokens (think budget) are accepted whatever
@@ -305,7 +312,7 @@ class Generator:
                     prop = prop[:next(j for j, t in enumerate(prop) if t >= eng.n_embed)]
                 if prop and m >= self.ngram_min:
                     return prop + [prop[-1]] * (kl - len(prop)), (TV or eng.T_dec), "ngram"
-            depth = min(self.mtp_depth, kl) if TV else k
+            depth = min(ad["d"], kl) if TV else k
             ds = [d1]
             for j in range(1, depth):
                 am = eng.mtp.run([ds[-1]], q, [row if j == 1 else 0])
@@ -339,6 +346,16 @@ class Generator:
                 if kind == "mtp":  # accepted MTP drafts per step: hist[n] (n of len(drafts))
                     h = stats.setdefault("mtp_hist", [0] * 16)
                     h[n] += 1
+                    stats["mtp_depth_sum"] = stats.get("mtp_depth_sum", 0) + kk
+            if kind == "mtp" and self.mtp_depth_auto:
+                # long accepted runs come in stretches (code, quotes): go deeper while the whole chain is accepted,
+                # back to the 4-row mode as soon as the drafts miss early (each extra draft costs an MTP run)
+                if n == kk:
+                    ad["d"] = min(ad["d"] + 2, d_max)
+                elif n <= 1:
+                    ad["d"] = k
+                elif n < kk - 2:
+                    ad["d"] = max(ad["d"] - 2, k)
             # committed to the main state: cur + drafts[:n]
             self.processed += [cur] + drafts[:n]
             stop = False
