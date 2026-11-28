@@ -69,10 +69,21 @@ class MLPDecode:
         del w3
         w2 = None if has_cache(cp("down"), dn) else sd[prefix + "down_proj.weight"].T.contiguous().to(torch.bfloat16)
         self.w2 = DecodeLinear(dev, w2, dn, cache_file=cp("down"), shape=(I, H), name="mlp_down")
+        # silu(gate) * up written straight into the down projection's input layout (kernels/swiglu_*.cpp): one program
+        # instead of multiply + to interleaved + slice + reshard, same values
+        self.swiglu = None
+        if env("FUSED_SWIGLU", "1") == "1":
+            from .swiglu_kernel import SwiGLUKernel
+            self.swiglu = SwiGLUKernel(dev, self.w2.K, self.w2.xmem, ncores=48)
 
     def __call__(self, x):
         g = self.w1(x, out_mem=None)  # width-sharded L1
         u = self.w3(x, out_mem=None)
+        if self.swiglu is not None:
+            h = self.swiglu(g, u)
+            ttnn.deallocate(g)
+            ttnn.deallocate(u)
+            return self.w2(h, out_mem=_L1)
         h = ttnn.multiply(g, u, input_tensor_a_activations=[ttnn.UnaryOpType.SILU],
                           memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG)
         ttnn.deallocate(g)
