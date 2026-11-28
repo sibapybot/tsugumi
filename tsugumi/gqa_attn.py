@@ -34,7 +34,8 @@ def _cores(coords):
 
 class GQAAttention:
     def __init__(self, dev, T, NH=24, NKV=4, HD=256, block_size=64, chunk_tiles=2, splits=None,
-                 fidelity=ttnn.MathFidelity.HiFi4, nblocks=4096, kv_dtype=ttnn.bfloat16, lanes=1):
+                 fidelity=ttnn.MathFidelity.HiFi4, nblocks=4096, kv_dtype=ttnn.bfloat16, lanes=1, noncausal=False):
+        self.noncausal = int(noncausal)
         assert T == 32 or (16 % T == 0 and T >= 2)
         assert lanes == 1 or (T < 32 and lanes * T <= 32)
         self.lanes = NU = lanes
@@ -128,7 +129,7 @@ class GQAAttention:
             core_ranges=cores, compile_time_args=ct, runtime_args=rt, config=cfg)
         # ---- main ----
         ins = [q, kc, vc, pos[0], self.sc, self.cf, pt[0]]
-        r_ct = [T, RT, CT, S, self.BS, NKV, self.posb, self.GH, HDT, self.qmode, self.ptb, self.kvtb]
+        r_ct = [T, RT, CT, S, self.BS, NKV, self.posb, self.GH, HDT, self.qmode, self.ptb, self.kvtb, self.noncausal]
         for t in ins:
             r_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
 

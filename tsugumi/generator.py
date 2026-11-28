@@ -102,6 +102,8 @@ class Generator:
         self.mtp_depth_auto = d == "auto"
         self.mtp_depth = self.k if self.mtp_depth_auto else int(d)
         self.mtp_depth_max = int(env("MTP_DEPTH_MAX", "7"))
+        # DFlash2 drafts (engine with a drafter and the 8-row verify mode): replace the MTP chain
+        self.dflash = getattr(eng, "dflash", None) if eng.T_verify == 8 else None
         self.convs = []
         self.cur = None
         self.tick = 0
@@ -295,7 +297,7 @@ class Generator:
         ad = dict(d=self.mtp_depth)  # current MTP depth (adapted when mtp_depth_auto)
         d_max = min(self.mtp_depth_max, kl) if TV else k
 
-        def plan(d1, q, row):
+        def plan(d1, q, row, mtp=True):
             """Drafts for the next step and how to verify them: forced tokens (think budget) are accepted whatever
             the model predicts; else the prompt-lookup proposal if the context's suffix repeats an earlier stretch
             (>= ngram_min tokens), else d1 + MTP chained drafts (T_dec mode). Returns (drafts, mode T, kind)."""
@@ -312,6 +314,8 @@ class Generator:
                     prop = prop[:next(j for j, t in enumerate(prop) if t >= eng.n_embed)]
                 if prop and m >= self.ngram_min:
                     return prop + [prop[-1]] * (kl - len(prop)), (TV or eng.T_dec), "ngram"
+            if not mtp:
+                return None, None, None
             depth = min(ad["d"], kl) if TV else k
             ds = [d1]
             for j in range(1, depth):
@@ -320,7 +324,16 @@ class Generator:
                 q += 1
             return ds, (TV if depth > k else eng.T_dec), "mtp"
 
-        drafts, Tm, kind = plan(d, p + 1, last_rows - 1)
+        dfl = self.dflash
+
+        def plan_dflash():
+            """Forced tokens or n-gram drafts as in plan(), else the DFlash2 block after the anchor cur at position p."""
+            dr, tm, kd = plan(None, None, None, mtp=False)
+            if kd is not None:
+                return dr, tm, kd
+            return dfl.draft(cur, p), TV, "dflash"
+
+        drafts, Tm, kind = plan_dflash() if dfl is not None else plan(d, p + 1, last_rows - 1)
         while True:
             eng.use_T(Tm)
             kk = len(drafts)
@@ -343,7 +356,7 @@ class Generator:
                 if kind == "ngram":
                     stats["ngram_steps"] += 1
                     stats["ngram_accepted"] += n
-                if kind == "mtp":  # accepted MTP drafts per step: hist[n] (n of len(drafts))
+                if kind in ("mtp", "dflash"):  # accepted drafts per step: hist[n] (n of len(drafts))
                     h = stats.setdefault("mtp_hist", [0] * 16)
                     h[n] += 1
                     stats["mtp_depth_sum"] = stats.get("mtp_depth_sum", 0) + kk
@@ -367,6 +380,8 @@ class Generator:
                     yield t
                 except GeneratorExit:  # the consumer stopped (client disconnected): same state as a normal stop
                     eng._a_prev = n + 1
+                    if dfl is not None:
+                        dfl.commit(p, Tm)
                     raise
                 if account(t):
                     stop = True
@@ -374,6 +389,8 @@ class Generator:
             if stop:
                 # the main state holds cur + drafts[:n]; the next prompt must re-feed from there
                 eng._a_prev = n + 1
+                if dfl is not None:  # keep the drafter context complete for a follow-up turn
+                    dfl.commit(p, Tm)
                 if stats is not None and think is not None:
                     stats["think_tokens"] = st["n_think"]
                 return
@@ -381,6 +398,14 @@ class Generator:
                 stats["think_tokens"] = st["n_think"]
             if ng is not None:
                 ng.extend(new)
+            if dfl is not None:
+                dfl.commit(p, Tm)  # the drafter context of the verified rows (the accepted ones are kept)
+                eng.use_T(eng.T_dec)
+                cur = new[-1]
+                p = p + n + 1
+                a_prev = n + 1
+                drafts, Tm, kind = plan_dflash()
+                continue
             am = eng.mtp.run(new, p + 1, list(range(n + 1)))  # always (in this step's mode): fills the MTP KV
             eng.use_T(eng.T_dec)
             drafts, Tm, kind = plan(am[n], p + n + 2, n)

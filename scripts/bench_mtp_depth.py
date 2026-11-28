@@ -39,6 +39,9 @@ def main():
         eng.init_spec(4, mtp=True, verify_T=8)
         eng.init_prefill(32)
         eng.init_verify(8)
+        if os.environ.get("TSUGUMI_DFLASH") == "1":
+            from tsugumi.dflash import DFlashDrafter
+            eng.dflash = DFlashDrafter(eng, os.path.expanduser("~/models/Qwen3.8-27B-DFlash2"), log=lambda m: None)
         eng.capture_all()
         gen = Generator(eng)
         prompts = []
@@ -75,6 +78,9 @@ def main():
                 per_prompt.append((len(out) - 1) / dt)
             if ref is None:
                 ref = outs
+                if os.environ.get("BENCH_OUT"):
+                    import json
+                    json.dump(outs, open(os.environ["BENCH_OUT"], "w"))
             same = sum(a == b for a, b in zip(outs, ref))
             n = sum(hist)
             share = ", ".join(f"{100 * h / n:.0f}" for h in hist[:(gen.mtp_depth_max if depth == "auto" else depth) + 1])

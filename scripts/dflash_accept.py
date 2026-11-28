@@ -64,6 +64,7 @@ class Drafter:
         self.succ = f.get_tensor("candidate_selector.successor_codebook")
         self.hproj = g("candidate_selector.hidden_projection.weight")
         self.embed, self.lm_head = embed, lm_head  # target's (bf16)
+        self.vocab = None  # optional LongTensor of allowed draft ids (TSUGUMI_DFLASH_VOCAB=draft: the MTP draft vocabulary)
         self.rope = Rope()
         self.K = [torch.zeros(0, NKV, HD) for _ in range(5)]
         self.V = [torch.zeros(0, NKV, HD) for _ in range(5)]
@@ -118,8 +119,12 @@ class Drafter:
             m = mm(F.silu(mm(h, L["mlp.gate_proj.weight"])) * mm(h, L["mlp.up_proj.weight"]), L["mlp.down_proj.weight"])
             x = res + self.conv(m, co[:, 1], L["mlp_conv.base_kernel"][1])
         hid = rms(x, self.norm)[1:]  # rows after the anchor propose positions p+1 .. p+B-1
-        logits = mm(hid, self.lm_head)
-        unary, cand = logits.float().topk(TOPK, -1)  # [B-1, K]
+        if self.vocab is not None:
+            unary, ci = mm(hid, self.lm_head[self.vocab]).float().topk(TOPK, -1)
+            cand = self.vocab[ci]
+        else:
+            logits = mm(hid, self.lm_head)
+            unary, cand = logits.float().topk(TOPK, -1)  # [B-1, K]
         hp = mm(hid, self.hproj)  # [B-1, 256]
         prev_ids = torch.cat([torch.full((1, TOPK), anchor), cand[:-1]])
         pred = self.pred[prev_ids].float()  # [B-1, K(prev), 256]
@@ -140,7 +145,12 @@ def main():
     sd = LazySD(MODEL)
     t0 = time.time()
     dr = Drafter(path, sd[LM_PREFIX + "embed_tokens.weight"].to(torch.bfloat16), sd["lm_head.weight"].to(torch.bfloat16))
-    print(f"drafter loaded in {time.time() - t0:.0f}s; threads {torch.get_num_threads()}", flush=True)
+    if os.environ.get("TSUGUMI_DFLASH_VOCAB") == "draft":
+        dr.vocab = torch.load(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tsugumi",
+                                           "draft_vocab.pt")).long()
+        dr.lm_head = dr.lm_head  # rows gathered per call
+    print(f"drafter loaded in {time.time() - t0:.0f}s; threads {torch.get_num_threads()}; "
+          f"vocab {'draft ' + str(len(dr.vocab)) if dr.vocab is not None else 'full'}", flush=True)
     tot = dict(steps=0, toks=0, top1_toks=0, mtp=0.0)
     hist = [0] * B
     for k, s in enumerate(data["seqs"]):

@@ -405,6 +405,7 @@ class Qwen35Engine:
         self.logits_out = None
         self.fused_gdn = env('FUSED_GDN', '1') == '1'
         self.batch = None  # tsugumi.batch.BatchMode (batched decode), set by BatchMode
+        self.dflash = None  # tsugumi.dflash.DFlashDrafter: forward_spec copies its target features
         self.state_io = None
         self.between_chunks = None  # called between prefill chunks (the batch scheduler runs lane steps there)
         # chunked SDPA prefill (needs aligned chunk starts); superseded by the GQA kernel (TSUGUMI_GQA_ATTN=1)
@@ -643,7 +644,8 @@ class Qwen35Engine:
 
     def forward_spec(self):
         x = self.x_in
-        for L in self.layers:
+        dfl = self.dflash if not self.sh.batch else None  # DFlash2 drafter: copy its target features
+        for li, L in enumerate(self.layers):
             h = self._norm(x, L["in_norm"])
             a = L["mix"].forward_spec(h, self.sh)
             ttnn.deallocate(h)
@@ -660,6 +662,10 @@ class Qwen35Engine:
             ttnn.deallocate(m)
             ttnn.deallocate(x)
             x = x2
+            if dfl is not None and li in dfl.feats:
+                t = ttnn.to_memory_config(x, ttnn.DRAM_MEMORY_CONFIG)
+                ttnn.copy(t, dfl.feats[li])
+                ttnn.deallocate(t)
         h = self._norm(x, self.final_norm)
         ttnn.deallocate(x)
         hidden = ttnn.to_memory_config(h, ttnn.DRAM_MEMORY_CONFIG)  # final normed hidden (MTP input)
@@ -778,11 +784,20 @@ class Qwen35Engine:
         if bm is not None:
             self.use_T(self.T_dec)
             bm.warmup_handoff()
+        dfl = self.dflash
+        if dfl is not None:  # the drafter's graphs: context commits of every T-row mode, the draft
+            self.use_T(self.T_dec)
+            self.pager.ensure(64)
+            for T in sorted(dfl.kvw):
+                dfl.commit(0, T)
+            dfl.draft(0, 0)
         for T in modes:
             self.use_T(T)
             self.capture_spec(compile_first=False)
             if self.mtp is not None:
                 self.mtp.capture(compile_first=False)
+        if dfl is not None:
+            dfl.capture()
         self.use_T(self.T_dec)
         self.reset_spec()
 
@@ -818,6 +833,8 @@ class Qwen35Engine:
             self.use_T(T)
             chunk = ids[pos:pos + n]
             self.run_spec(chunk, start + pos, a_prev)
+            if self.dflash is not None:  # the drafter's context K/V of these rows (target features of this chunk)
+                self.dflash.commit(start + pos, T)
             # the last chunk's pick is the next token (sampled if a sampler is set; earlier chunks draw nothing, so
             # a seed gives the same text however the prompt is split); before the MTP run (it overwrites hid_src)
             last = self._pick_row(len(chunk) - 1) if pos + len(chunk) == len(ids) else -1
@@ -844,7 +861,7 @@ class Qwen35Engine:
         T-row mode up to the boundary), else prefill_spec. Same return value as prefill_spec."""
         lp = getattr(self, "large", None)
         k = (-start) % 64
-        if lp is None or len(ids) - k < 64:
+        if lp is None or len(ids) - k < 64 or self.dflash is not None:  # DFlash2: context from the T-row modes
             return self.prefill_spec(ids, start=start, with_mtp=with_mtp)
         if k:
             smp, self.sampler = self.sampler, None  # only the final token is picked with the sampler

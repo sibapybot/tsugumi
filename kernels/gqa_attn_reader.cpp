@@ -7,7 +7,8 @@
 //   SC  : bf16 tile, ones in row 0 of each face (reduce scaler);  CF : 2 fp32 tiles (-1e30, 0)
 //   Kc/Vc : [blocks, NKV, BS, HD] TILE, KVTB bytes per tile (2048 bf16, 1088 bfp8_b);  PT : int32 row-major [1, nblocks] page table (logical -> physical block)
 //   POS : int32 [T] (positions of the T rows; only POS[0] is used, rows are consecutive)
-// CT: 0 T, 1 RT, 2 CT, 3 S, 4 BS, 5 NKV, 6 POSB, 7 GH, 8 HDT, 9 QMODE, 10 PTB, 11 KVTB, then accessors Q, Kc, Vc, POS, SC, CF, PT
+// CT: 0 T, 1 RT, 2 CT, 3 S, 4 BS, 5 NKV, 6 POSB, 7 GH, 8 HDT, 9 QMODE, 10 PTB, 11 KVTB, 12 NONCAUSAL (every row sees
+//     all N keys, e.g. a DFlash draft block), then accessors Q, Kc, Vc, POS, SC, CF, PT
 // RT: 0..6 addrs (POS / PT: this core's lane), 7 g, 8 s (split within the lane), 9 R0 (lane's first Q row, QMODE 0)
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
@@ -34,7 +35,8 @@ void kernel_main() {
     constexpr uint32_t QMODE = get_compile_time_arg_val(9);
     constexpr uint32_t PTB = get_compile_time_arg_val(10);
     constexpr uint32_t KVTB = get_compile_time_arg_val(11);
-    constexpr auto aQ = TensorAccessorArgs<12>();
+    constexpr uint32_t NONCAUSAL = get_compile_time_arg_val(12);
+    constexpr auto aQ = TensorAccessorArgs<13>();
     constexpr auto aK = TensorAccessorArgs<aQ.next_compile_time_args_offset()>();
     constexpr auto aV = TensorAccessorArgs<aK.next_compile_time_args_offset()>();
     constexpr auto aP = TensorAccessorArgs<aV.next_compile_time_args_offset()>();
@@ -153,7 +155,7 @@ void kernel_main() {
             for (uint32_t rt = 0; rt < RT; ++rt) {
                 for (uint32_t rr = 0; rr < 32; ++rr) {
                     const uint32_t r = rt * 32 + rr;
-                    const uint32_t lim = (r < GH * T) ? P0 + (r % T) : N - 1;
+                    const uint32_t lim = (r < GH * T && !NONCAUSAL) ? P0 + (r % T) : N - 1;
                     for (uint32_t j = 0; j < CT; ++j) {
                         volatile tt_l1_ptr uint16_t* mt = m + (rt * CT + j) * 1024;
                         const uint32_t kb = base + j * 32;

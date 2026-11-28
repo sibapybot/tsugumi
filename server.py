@@ -108,11 +108,20 @@ class Backend:
             with stage("vision encoder weights (bfp8, ~0.5 GiB)"):
                 self.vision_tt = VisionTT(self.dev, MODEL_DIR, f"{CACHE}/bfp4", log=log.info)
         tv = int(env("VERIFY_T", "8"))  # longer verify mode for prompt-lookup drafts (0 = off)
+        dflash_dir = os.path.expanduser(env("DFLASH_DIR", "~/models/Qwen3.8-27B-DFlash2")) \
+            if env("DFLASH", "0") == "1" else None
+        if dflash_dir:
+            tv = 8  # DFlash2 drafts 7 tokens: the 8-row verify mode
         with stage(f"T-row modes (verify T={T}{f', {tv}' if tv else ''}, prefill T={prefill_T}) and MTP head"):
             self.eng.init_spec(T, mtp=True, verify_T=tv or None)
             self.eng.init_prefill(prefill_T)
             if tv:
                 self.eng.init_verify(tv)
+        if dflash_dir:  # DFlash2 drafter (z-lab/Qwen3.8-27B-DFlash2): before the traces
+            from tsugumi.dflash import DFlashDrafter
+            with stage(f"DFlash2 drafter ({dflash_dir})"):
+                self.eng.dflash = DFlashDrafter(self.eng, dflash_dir, check_hash=env("DFLASH_CHECK", "1") == "1",
+                                                log=log.info)
         if env("LARGE_PREFILL", "1") == "1":  # must come before capture_all
             with stage("large-T prefill and warm-up (compiles every chunk shape)"):
                 self.eng.init_large_prefill(int(env("LARGE_T", "1024")))
@@ -1102,6 +1111,8 @@ def log_settings(a):
         ("images", "off" if g("IMAGES", "1") != "1" else
                    f"on (ViT on the {'device' if g('VISION_DEVICE', '1') == '1' else 'CPU'}, max {g('IMAGE_MAX_PIXELS', str(1 << 20))} pixels/image, "
                    f"cache {g('IMAGE_CACHE_TOKENS', '65536')} tokens, URL fetch={g('IMAGE_FETCH', '1')})"),
+        ("drafts (DFlash2)", "off" if g("DFLASH", "0") != "1" else
+                             f"on ({g('DFLASH_DIR', '~/models/Qwen3.8-27B-DFlash2')}, vocab {g('DFLASH_VOCAB', 'draft')})"),
         ("batch", "off (one request at a time)" if int(g("BATCH", "1")) <= 1 else
                   f"{g('BATCH', '1')} lanes (concurrent requests share each step)"),
         ("conversations", f"multi={g('MULTI_CONV', '1')} max={g('MAX_CONVS', '8')} snapshot={g('SNAPSHOT', '1')}"),
