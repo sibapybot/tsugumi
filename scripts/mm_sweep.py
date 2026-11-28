@@ -15,7 +15,9 @@ import ttnn
 from tsugumi.ops import DecodeLinear, TILE
 
 SHAPES = {"mlp_gate_up": (5120, 17408), "mlp_down": (17408, 5120), "gdn_in": (5120, 16480), "gdn_out": (6144, 5120),
-          "attn_qkvg": (5120, 14336), "attn_o": (6144, 5120)}
+          "attn_qkvg": (5120, 14336), "attn_o": (6144, 5120),
+          # DFlash2 drafter (block 8): conv kernel projection, fused qkv, o, down
+          "dfl_conv": (5120, 1280), "dfl_qkv": (5120, 6144), "dfl_o": (4096, 5120), "dfl_down": (17408, 5120)}
 B4 = 576 / 1024
 
 
@@ -46,24 +48,29 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--shapes", default="gdn_out,mlp_down,mlp_gate_up,gdn_in,attn_qkvg")
     ap.add_argument("--bw", type=float, default=512.0)
+    ap.add_argument("--dtype", default="bfp4", choices=("bfp4", "bfp8"))
+    ap.add_argument("--fidelity", default=None, choices=("LoFi", "HiFi2", "HiFi4"), help="default: DecodeLinear's")
     a = ap.parse_args()
     dev = ttnn.open_device(device_id=0, trace_region_size=128 << 20, l1_small_size=24576)
     try:
         print(f"DRAM banks: {dev.dram_grid_size().x}", flush=True)
+        dt = ttnn.bfloat4_b if a.dtype == "bfp4" else ttnn.bfloat8_b
+        bpe = B4 if a.dtype == "bfp4" else 1088 / 1024
+        fid = getattr(ttnn.MathFidelity, a.fidelity) if a.fidelity else None
         for name in a.shapes.split(","):
             K, N = SHAPES[name]
-            ideal = K * N * B4 / (a.bw * 1e9)
-            default = DecodeLinear(dev, None, ttnn.bfloat4_b, shape=(K, N), no_weight=True)
+            ideal = K * N * bpe / (a.bw * 1e9)
+            default = DecodeLinear(dev, None, dt, shape=(K, N), no_weight=True)
             dflt = (3 if K <= 5120 else 2, default.pc.in0_block_w, default.in0_cores)
             res = []
             w = torch.randn(K, N) * 0.02
             for workers in (1, 2, 3):  # the op accepts 1..3
-                lin0 = DecodeLinear(dev, w, ttnn.bfloat4_b, workers=workers, name=name)  # weights for this padding
+                lin0 = DecodeLinear(dev, w, dt, workers=workers, name=name)  # weights for this padding
                 for cores in in0_options(K // TILE):
                     pk = K // TILE // cores
                     for bw_ in sorted({d for d in (1, 2, 3, 4, 6, 8, pk) if pk % d == 0}):
                         try:
-                            lin = DecodeLinear(dev, None, ttnn.bfloat4_b, workers=workers, in0_block_w=bw_,
+                            lin = DecodeLinear(dev, None, dt, workers=workers, in0_block_w=bw_, fidelity=fid,
                                                in0_cores=cores, shape=(K, N), no_weight=True)
                             lin.w = lin0.w
                             x = ttnn.from_torch(torch.randn(1, 1, TILE, K) * 0.1, dtype=ttnn.bfloat16,
