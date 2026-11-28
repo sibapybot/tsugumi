@@ -207,3 +207,74 @@ class GDNFusedKernel:
         ]
         ttnn.generic_op(ins + [OUT], ttnn.ProgramDescriptor(kernels=kd, cbs=self.cbs))
         return OUT
+
+
+class GDNFrontKernel:
+    """GDN front end in one program (kernels/gdn_front_*.cpp, gdn_ab_*.cpp), replacing ~22 small ops per layer: the
+    conv history update (Hc <- MH @ [Hc; Bp]), the 4-tap causal conv over [Hc; B] through the shift matrices MS_j,
+    silu, Bp <- B, and the decay / beta (GE = exp(softplus(a + dt_bias) * -exp(A_log)), BE = sigmoid(b)).
+
+    Y: in-projection output [1,1,32,Np] (qkv | z | a | b), HC / BP: [1,1,32,qkv] (updated in place), MH: [1,1,32,64],
+    MS: [1,1,32,256] (the 4 shift matrices side by side), TAPS: [1,1,32,4*qkv] (tap j of channel c in every row),
+    BIAS / COEF: [1,1,32,2*NV] fp32 (every row). Returns X [1,1,32,qkv] bf16, GE, BE [1,1,32,2*NV] fp32 (L1).
+    """
+
+    def __init__(self, dev, qkv_dim, NV, ab_col, ncores=80):
+        self.dev, self.qkv, self.NV = dev, qkv_dim, NV
+        self.QT = qkv_dim // 32
+        self.NT = (2 * NV + 31) // 32
+        self.Y0 = ab_col // 32
+        assert ab_col % 32 == 0
+        grid = dev.compute_with_storage_grid_size()
+        per = -(-self.QT // ncores)
+        self.ranges = [(i * per, min((i + 1) * per, self.QT)) for i in range(ncores) if i * per < self.QT]
+        n = len(self.ranges)
+        self.coords = [(i % grid.x, i // grid.x) for i in range(n)]
+        self.ab_coord = (n % grid.x, n // grid.x)
+        mk = lambda coords: ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(x, y), ttnn.CoreCoord(x, y))
+                                               for x, y in coords])
+        self.cores, self.ab_core = mk(self.coords), mk([self.ab_coord])
+        bf = lambda i, k, c: ttnn.CBDescriptor(total_size=k * 2048, core_ranges=c, format_descriptors=[
+            ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.bfloat16, page_size=2048)])
+        f32 = lambda i, k, c: ttnn.CBDescriptor(total_size=k * 4096, core_ranges=c, format_descriptors=[
+            ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.float32, page_size=4096)])
+        q, a = self.cores, self.ab_core
+        self.cbs = [bf(0, 2, q), bf(1, 8, q), bf(2, 2, q), bf(3, 2, q), bf(4, 2, q), bf(5, 8, q), bf(6, 2, q),
+                    bf(16, 2, q), bf(17, 2, q),
+                    bf(0, self.NT, a), f32(1, self.NT, a), f32(2, self.NT, a), f32(16, 2, a), f32(17, 2, a)]
+        self.ccfg = ttnn.ComputeConfigDescriptor()  # bf16 dst: 8 tiles (MH / MS selections are exact)
+        self.ccfg.math_fidelity = ttnn.MathFidelity.HiFi4
+        self.ab_cfg = ttnn.ComputeConfigDescriptor()
+        self.ab_cfg.math_fidelity = ttnn.MathFidelity.HiFi4
+        self.ab_cfg.fp32_dest_acc_en = True
+
+    def __call__(self, Y, HC, BP, MH, MS, TAPS, BIAS, COEF):
+        X = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 32, self.qkv]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.dev,
+                                           ttnn.L1_MEMORY_CONFIG)
+        GE = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 32, self.NT * 32]), ttnn.float32, ttnn.TILE_LAYOUT,
+                                            self.dev, ttnn.L1_MEMORY_CONFIG)
+        BE = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 32, self.NT * 32]), ttnn.float32, ttnn.TILE_LAYOUT,
+                                            self.dev, ttnn.L1_MEMORY_CONFIG)
+        acc = lambda *ts: [a for t in ts for a in ttnn.TensorAccessorArgs(t).get_compile_time_args()]
+        K = lambda src, cores, ct, rt, cfg: ttnn.KernelDescriptor(
+            kernel_source=os.path.join(KDIR, src), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores, compile_time_args=ct, runtime_args=rt, config=cfg)
+        ins = [Y, HC, BP, MH, MS, TAPS]
+        ad = [t.buffer_address() for t in ins]
+        r_rt = [((x, y), ad + [c0, c1]) for (x, y), (c0, c1) in zip(self.coords, self.ranges)]
+        w_rt = [((x, y), [HC.buffer_address(), X.buffer_address(), c0, c1]) for (x, y), (c0, c1) in
+                zip(self.coords, self.ranges)]
+        c_rt = [((x, y), [c1 - c0]) for (x, y), (c0, c1) in zip(self.coords, self.ranges)]
+        abx = [(self.ab_coord, [Y.buffer_address(), BIAS.buffer_address(), COEF.buffer_address()])]
+        abw = [(self.ab_coord, [GE.buffer_address(), BE.buffer_address()])]
+        prog = ttnn.ProgramDescriptor(kernels=[
+            K("gdn_front_reader.cpp", self.cores, [self.QT] + acc(*ins), r_rt, ttnn.ReaderConfigDescriptor()),
+            K("gdn_front_writer.cpp", self.cores, acc(HC, X), w_rt, ttnn.WriterConfigDescriptor()),
+            K("gdn_front_compute.cpp", self.cores, [], c_rt, self.ccfg),
+            K("gdn_ab_reader.cpp", self.ab_core, [self.NT, self.Y0] + acc(Y, BIAS, COEF), abx,
+              ttnn.ReaderConfigDescriptor()),
+            K("gdn_ab_writer.cpp", self.ab_core, [self.NT] + acc(GE, BE), abw, ttnn.WriterConfigDescriptor()),
+            K("gdn_ab_compute.cpp", self.ab_core, [self.NT], [(self.ab_coord, [])], self.ab_cfg),
+        ], cbs=self.cbs)
+        ttnn.generic_op(ins + [BIAS, COEF, X, GE, BE], prog)
+        return X, GE, BE

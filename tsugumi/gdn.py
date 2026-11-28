@@ -74,6 +74,18 @@ class GDNDecode:
         nv = self.Nv
         self.ab_bias = row(torch.cat([w.dt_bias.float(), torch.zeros(nv)]), ttnn.float32)
         self.ab_coef = row(torch.cat([-w.A_log.float().exp(), torch.zeros(nv)]), ttnn.float32)
+        # fused front end (kernels/gdn_front_*.cpp): taps / bias / coefficients repeated over the 32 rows
+        self.front = None
+        from .env import env
+        if env("FUSED_GDN_FRONT", "1") == "1":
+            from .gdn_kernel import GDNFrontKernel
+            full = lambda t, dt: ttnn.from_torch(t.reshape(1, 1, 1, -1).expand(1, 1, 32, -1).contiguous().to(
+                torch.float32 if dt == ttnn.float32 else torch.bfloat16), dtype=dt, layout=ttnn.TILE_LAYOUT,
+                device=dev)
+            self.taps_full = full(taps.T.reshape(-1), ttnn.bfloat16)  # [32, Kc * qkv]: tap j of channel c at j*qkv+c
+            self.ab_bias_full = full(torch.cat([w.dt_bias.float(), torch.zeros(nv)]), ttnn.float32)
+            self.ab_coef_full = full(torch.cat([-w.A_log.float().exp(), torch.zeros(nv)]), ttnn.float32)
+            self.front = GDNFrontKernel(dev, self.qkv_dim, nv, self.qkv_dim + self.vd)
         self.norm_w = ttnn.from_torch(
             w.norm.reshape(1, -1).to(torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev
         )
@@ -206,6 +218,22 @@ class GDNDecode:
         """x [1,1,32,H] rows 0..T-1 = tokens. sh: shared step tensors (m_hist, m_shift[4], idx)."""
         Hc, Bp, snap = (self.Hc_b, self.Bp_b, self.snap_b) if sh.batch else (self.Hc, self.Bp, self.snap)
         y = self.w_in(x, out_mem=_L1)
+        if self.front is not None:
+            conv, ge, be = self.front(y, Hc, Bp, sh.m_hist, sh.m_shift_all, self.taps_full, self.ab_bias_full,
+                                      self.ab_coef_full)
+        else:
+            conv, ge, be = self._front_ops(y, sh, Hc, Bp)
+        o = self.kern_T[sh.key](conv, y, ge, be, self.consts_by_T[sh.key], snap, sh.idx)
+        ttnn.deallocate(conv)
+        ttnn.deallocate(ge)
+        ttnn.deallocate(be)
+        ttnn.deallocate(y)
+        out = self.w_out(o, out_mem=_L1)
+        ttnn.deallocate(o)
+        return out
+
+    def _front_ops(self, y, sh, Hc, Bp):
+        """The front end as separate ops (TSUGUMI_FUSED_GDN_FRONT=0): conv history, causal conv, silu, decay / beta."""
         qd, zd, nv = self.qkv_dim, self.qkv_dim + self.vd, self.Nv
         B = ttnn.slice(y, (0, 0, 0, 0), (1, 1, 32, qd), memory_config=_L1)
         cat = ttnn.concat([Hc, Bp], dim=2, memory_config=_L1)
@@ -230,14 +258,7 @@ class GDNDecode:
                       memory_config=_L1)
         be = ttnn.sigmoid(u, memory_config=_L1)
         ttnn.deallocate(u)
-        o = self.kern_T[sh.key](conv, y, ge, be, self.consts_by_T[sh.key], snap, sh.idx)
-        ttnn.deallocate(conv)
-        ttnn.deallocate(ge)
-        ttnn.deallocate(be)
-        ttnn.deallocate(y)
-        out = self.w_out(o, out_mem=_L1)
-        ttnn.deallocate(o)
-        return out
+        return conv, ge, be
 
     def forward_decode_fused(self, x):
         """T=1 decode with the fused post-conv kernel. x [1,1,32,H] (row 0 valid)."""
