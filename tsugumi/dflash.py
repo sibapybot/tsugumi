@@ -399,11 +399,13 @@ class DFlashDrafter:
         return hp, v, torch.gather(pi[:, :C * TOPK] + off, 1, j)
 
     def capture(self):
-        """Trace the 8-row context commit (decode) and the draft; the other commits (prefill) stay eager."""
-        tid = ttnn.begin_trace_capture(self.dev, cq_id=0)
-        self.commit_graph(B)
-        ttnn.end_trace_capture(self.dev, tid, cq_id=0)
-        self.traces[("commit", B)] = tid
+        """Trace the context commits of the decode modes (8 rows: DFlash2 / n-gram steps; 4 rows: MTP steps in the
+        hybrid mode, the decode-size prefill chunks) and the draft; the 32-row commits (prefill) stay eager."""
+        for T in (4, B):
+            tid = ttnn.begin_trace_capture(self.dev, cq_id=0)
+            self.commit_graph(T)
+            ttnn.end_trace_capture(self.dev, tid, cq_id=0)
+            self.traces[("commit", T)] = tid
         tid = ttnn.begin_trace_capture(self.dev, cq_id=0)
         outs = self.draft_graph()
         ttnn.end_trace_capture(self.dev, tid, cq_id=0)

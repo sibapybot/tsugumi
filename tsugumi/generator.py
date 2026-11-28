@@ -104,6 +104,20 @@ class Generator:
         self.mtp_depth_max = int(env("MTP_DEPTH_MAX", "7"))
         # DFlash2 drafts (engine with a drafter and the 8-row verify mode): replace the MTP chain
         self.dflash = getattr(eng, "dflash", None) if eng.T_verify == 8 else None
+        # TSUGUMI_DFLASH_MODE: "dflash" (DFlash2 every step) or "auto" (default): DFlash2 while its recent acceptance
+        # is high (code, lists, quotes), the MTP chain (4-row verify, cheaper) after DFlash2 misses early (prose).
+        # The DFlash2 context is committed every step (~1 ms); the MTP context only on MTP steps and on the step that
+        # switches to MTP (DFLASH_MTP_FILL=1: every step, ~1.5 ms more per DFlash2 step; the gaps only cost MTP
+        # acceptance, the output stays exact). Switch to MTP when the EMA (weight DFLASH_EMA) of the accepted DFlash2
+        # drafts falls below DFLASH_LOW; probe DFlash2 again after two fully accepted MTP chains in a row or
+        # DFLASH_PROBE MTP steps, starting DFLASH_PROBE_EMA above the threshold (one early miss returns to MTP).
+        # P150A, scripts/bench_mtp_depth.py 3 256 8: MTP 46.3, DFlash2 47.2, auto 49.2 tok/s (outputs identical)
+        self.dflash_auto = env("DFLASH_MODE", "auto") == "auto"
+        self.dflash_low = float(env("DFLASH_LOW", "0.7"))
+        self.dflash_ema = float(env("DFLASH_EMA", "0.3"))
+        self.dflash_probe = int(env("DFLASH_PROBE", "16"))
+        self.dflash_probe_ema = float(env("DFLASH_PROBE_EMA", "0.25"))
+        self.dflash_fill = env("DFLASH_MTP_FILL", "0") == "1"  # MTP context also on DFlash2 steps (+~1.5 ms each)
         self.convs = []
         self.cur = None
         self.tick = 0
@@ -325,6 +339,22 @@ class Generator:
             return ds, (TV if depth > k else eng.T_dec), "mtp"
 
         dfl = self.dflash
+        hyb = dfl is not None and self.dflash_auto
+        sw = dict(mode="dflash", ema=self.dflash_low + 1.0, m_steps=0, m_full=0)
+
+        def switch(kind, n, kk):
+            """Drafter of the next step (hybrid mode) from the accepted drafts n of kk of the step just verified."""
+            if kind == "dflash":
+                sw["ema"] = (1 - self.dflash_ema) * sw["ema"] + self.dflash_ema * n
+                if sw["ema"] < self.dflash_low:
+                    sw.update(mode="mtp", m_steps=0, m_full=0)
+            elif kind == "mtp":
+                sw["m_steps"] += 1
+                sw["m_full"] = sw["m_full"] + 1 if n == kk else 0
+                if sw["m_full"] >= 2 or sw["m_steps"] >= self.dflash_probe:
+                    sw.update(mode="dflash", ema=self.dflash_low + self.dflash_probe_ema)  # one early miss: back
+            if stats is not None:
+                stats[f"{sw['mode']}_next"] = stats.get(f"{sw['mode']}_next", 0) + 1
 
         def plan_dflash():
             """Forced tokens or n-gram drafts as in plan(), else the DFlash2 block after the anchor cur at position p."""
@@ -400,11 +430,21 @@ class Generator:
                 ng.extend(new)
             if dfl is not None:
                 dfl.commit(p, Tm)  # the drafter context of the verified rows (the accepted ones are kept)
+                if hyb:
+                    switch(kind, n, kk)
+                    if self.dflash_fill or sw["mode"] == "mtp":  # the MTP context of these rows (this step's mode)
+                        am = eng.mtp.run(new, p + 1, list(range(n + 1)))
                 eng.use_T(eng.T_dec)
+                if not hyb or sw["mode"] == "dflash":
+                    cur = new[-1]
+                    p = p + n + 1
+                    a_prev = n + 1
+                    drafts, Tm, kind = plan_dflash()
+                    continue
+                drafts, Tm, kind = plan(am[n], p + n + 2, n)
                 cur = new[-1]
                 p = p + n + 1
                 a_prev = n + 1
-                drafts, Tm, kind = plan_dflash()
                 continue
             am = eng.mtp.run(new, p + 1, list(range(n + 1)))  # always (in this step's mode): fills the MTP KV
             eng.use_T(eng.T_dec)

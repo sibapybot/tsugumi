@@ -56,7 +56,7 @@ def main():
             gen.mtp_depth_auto = depth == "auto"
             gen.mtp_depth = gen.k if depth == "auto" else depth
             outs, steps, toks, t_dec, hist, dsum = [], 0, 0, 0.0, [0] * 16, 0
-            per_prompt = []
+            per_prompt, df_share = [], []
             for ids in prompts:
                 gen.reset()
                 st = {}
@@ -76,6 +76,8 @@ def main():
                     hist[i] += v
                 dsum += st.get("mtp_depth_sum", 0)
                 per_prompt.append((len(out) - 1) / dt)
+                if "dflash_next" in st or "mtp_next" in st:  # TSUGUMI_DFLASH_MODE=auto: share of DFlash2 steps
+                    df_share.append(st.get("dflash_next", 0) / max(st.get("dflash_next", 0) + st.get("mtp_next", 0), 1))
             if ref is None:
                 ref = outs
                 if os.environ.get("BENCH_OUT"):
@@ -87,6 +89,8 @@ def main():
             print(f"{str(depth):>5} {toks / steps:8.2f} {toks / t_dec:12.1f} {t_dec / steps * 1e3:8.1f}  [{share}] %   "
                   f"{same}/{len(outs)}   mean drafts {dsum / max(n, 1):.2f}", flush=True)
             print("      per prompt tok/s: " + " ".join(f"{v:.1f}" for v in per_prompt), flush=True)
+            if df_share:
+                print("      DFlash2 share of steps %: " + " ".join(f"{100 * v:.0f}" for v in df_share), flush=True)
     finally:
         ttnn.close_device(dev)
 

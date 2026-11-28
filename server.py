@@ -1112,7 +1112,8 @@ def log_settings(a):
                    f"on (ViT on the {'device' if g('VISION_DEVICE', '1') == '1' else 'CPU'}, max {g('IMAGE_MAX_PIXELS', str(1 << 20))} pixels/image, "
                    f"cache {g('IMAGE_CACHE_TOKENS', '65536')} tokens, URL fetch={g('IMAGE_FETCH', '1')})"),
         ("drafts (DFlash2)", "off" if g("DFLASH", "0") != "1" else
-                             f"on ({g('DFLASH_DIR', '~/models/Qwen3.8-27B-DFlash2')}, vocab {g('DFLASH_VOCAB', 'draft')})"),
+                             f"on ({g('DFLASH_DIR', '~/models/Qwen3.8-27B-DFlash2')}, vocab {g('DFLASH_VOCAB', 'draft')}, "
+                             f"mode {g('DFLASH_MODE', 'auto')})"),
         ("batch", "off (one request at a time)" if int(g("BATCH", "1")) <= 1 else
                   f"{g('BATCH', '1')} lanes (concurrent requests share each step)"),
         ("conversations", f"multi={g('MULTI_CONV', '1')} max={g('MAX_CONVS', '8')} snapshot={g('SNAPSHOT', '1')}"),
