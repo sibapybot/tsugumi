@@ -25,9 +25,19 @@ class LazySD:
         self.path = path
         self.map = json.load(open(os.path.join(path, "model.safetensors.index.json")))["weight_map"]
         self._open = {}
+        # TSUGUMI_WEIGHT_OVERRIDES: a safetensors file whose tensors replace the checkpoint's (scripts/gptq_bfp.py);
+        # use it with a cache dir that has no converted copy of them (scripts/gptq_cache.py)
+        ov = os.path.abspath(env("WEIGHT_OVERRIDES", "")) if env("WEIGHT_OVERRIDES", "") else ""
+        for fn in (sorted(os.path.join(ov, x) for x in os.listdir(ov) if x.endswith(".safetensors"))
+                   if os.path.isdir(ov) else [ov] if ov else []):  # a file or a directory of files
+            f = safe_open(fn, "pt")
+            self._open[fn] = f
+            self.map = {**self.map, **{k: fn for k in f.keys()}}
 
     def __getitem__(self, k):
         f = self.map[k]
+        if os.path.isabs(f):
+            return self._open[f].get_tensor(k)
         if f not in self._open:
             self._open[f] = safe_open(os.path.join(self.path, f), "pt")
         return self._open[f].get_tensor(k)
@@ -49,11 +59,33 @@ class Precision:
     DT = {"bfp4": ttnn.bfloat4_b, "bfp8": ttnn.bfloat8_b, "bf16": ttnn.bfloat16}
 
     def __init__(self, preset="mixed", **over):
+        """over: group=dtype for every layer, or group@layers=dtype for some layers (layers: "0-3,60-63"), e.g.
+        Precision("bfp4", **{"mlp_down@0-3,60-63": "bfp8"})."""
         self.d = dict(self.PRESETS[preset])
-        self.d.update(over)
+        self.per = {}  # layer index -> {group: dtype}
+        # TSUGUMI_PREC_SET="group[@layers]=dtype ...": the same overrides for the server and the scripts
+        over = {**dict(kv.split("=") for kv in env("PREC_SET", "").split()), **over}
+        for k, v in over.items():
+            if "@" in k:
+                g, spec = k.split("@")
+                assert g in self.d, g
+                for part in spec.split(","):
+                    lo, _, hi = part.partition("-")
+                    for i in range(int(lo), int(hi or lo) + 1):
+                        self.per.setdefault(i, {})[g] = v
+            else:
+                assert k in self.d, k
+                self.d[k] = v
 
     def __getitem__(self, k):
         return self.DT[self.d[k]]
+
+    def layer(self, i):
+        """The dtypes of decoder layer i (the per-layer overrides applied)."""
+        p = Precision.__new__(Precision)
+        p.d = {**self.d, **self.per.get(i, {})}
+        p.per = {}
+        return p
 
 
 class MLPDecode:
@@ -336,17 +368,18 @@ class Qwen35Engine:
         for i, lt in enumerate(self.layer_types):
             p = f"{LM_PREFIX}layers.{i}."
             c = os.path.join(cache_dir, f"L{i}")
+            lp = prec.layer(i)
             L = dict(type=lt, in_norm=norm_w(p + "input_layernorm.weight"),
                      post_norm=norm_w(p + "post_attention_layernorm.weight"))
             if lt == "linear_attention":
-                L["mix"] = GDNDecode(dev, GDNWeights(sd, p + "linear_attn."), tc, wdtype=prec["gdn_in"],
-                                     out_dtype=prec["gdn_out"], cache_prefix=c + ".gdn")
+                L["mix"] = GDNDecode(dev, GDNWeights(sd, p + "linear_attn."), tc, wdtype=lp["gdn_in"],
+                                     out_dtype=lp["gdn_out"], cache_prefix=c + ".gdn")
             else:
-                L["mix"] = AttnDecode(dev, sd, p + "self_attn.", tc, max_seq, wdtype=prec["attn_qkvg"],
+                L["mix"] = AttnDecode(dev, sd, p + "self_attn.", tc, max_seq, wdtype=lp["attn_qkvg"],
                                       cache_prefix=c + ".attn")
-                if prec["attn_o"] != prec["attn_qkvg"]:
+                if lp["attn_o"] != lp["attn_qkvg"]:
                     raise NotImplementedError("separate attn_o dtype")
-            L["mlp"] = MLPDecode(dev, sd, p + "mlp.", self.H, self.I, prec, c + ".mlp")
+            L["mlp"] = MLPDecode(dev, sd, p + "mlp.", self.H, self.I, lp, c + ".mlp")
             self.layers.append(L)
             log(f"loaded layer {i + 1}/{len(self.layer_types)} ({lt}), {time.time() - t0:.0f}s")
         self.final_norm = norm_w(LM_PREFIX + "norm.weight")
