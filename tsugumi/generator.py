@@ -118,6 +118,12 @@ class Generator:
         self.dflash_probe = int(env("DFLASH_PROBE", "16"))
         self.dflash_probe_ema = float(env("DFLASH_PROBE_EMA", "0.25"))
         self.dflash_fill = env("DFLASH_MTP_FILL", "0") == "1"  # MTP context also on DFlash2 steps (+~1.5 ms each)
+        # TSUGUMI_DFLASH_SHADOW=1 (analysis only, slower): every step also drafts with the drafter not used (both
+        # contexts filled) and records both proposals in stats["shadow"] as (anchor position, kind used, MTP drafts,
+        # DFlash2 drafts); scripts/analyze_dflash_switch.py scores them against the output
+        self.dflash_shadow = env("DFLASH_SHADOW", "0") == "1"
+        if self.dflash_shadow:
+            self.dflash_fill = True
         self.convs = []
         self.cur = None
         self.tick = 0
@@ -436,15 +442,23 @@ class Generator:
                         am = eng.mtp.run(new, p + 1, list(range(n + 1)))
                 eng.use_T(eng.T_dec)
                 if not hyb or sw["mode"] == "dflash":
+                    p0 = p
                     cur = new[-1]
                     p = p + n + 1
                     a_prev = n + 1
                     drafts, Tm, kind = plan_dflash()
+                    if hyb and self.dflash_shadow and stats is not None:
+                        md = plan(am[n], p0 + n + 2, n)
+                        stats.setdefault("shadow", []).append(
+                            (p, kind, md[0] if md[2] == "mtp" else None, drafts if kind == "dflash" else None))
                     continue
                 drafts, Tm, kind = plan(am[n], p + n + 2, n)
                 cur = new[-1]
                 p = p + n + 1
                 a_prev = n + 1
+                if self.dflash_shadow and stats is not None:
+                    stats.setdefault("shadow", []).append(
+                        (p, kind, drafts if kind == "mtp" else None, dfl.draft(cur, p) if kind == "mtp" else None))
                 continue
             am = eng.mtp.run(new, p + 1, list(range(n + 1)))  # always (in this step's mode): fills the MTP KV
             eng.use_T(eng.T_dec)

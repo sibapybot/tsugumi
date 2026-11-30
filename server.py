@@ -1105,6 +1105,8 @@ def log_settings(a):
         ("max_seq", f"{a.max_seq} tokens"),
         ("thinking", "no default budget" if a.thinking_budget < 0 else f"default budget {a.thinking_budget} tokens"),
         ("KV cache", g("KV_DTYPE", "bfp8")),
+        ("weights", "bfp4" + (f", last {g('LATE_BFP8', '0')} layers bfp8" if g("LATE_BFP8", "0") != "0" else "")
+         + (f", overrides {g('PREC_SET', '')}" if g("PREC_SET", "") else "")),
         ("prefill", f"large T {g('LARGE_T', '1024')} (on={g('LARGE_PREFILL', '1')}), SDPA {g('PREFILL_SDPA', 'hifi2')}"),
         ("drafts", f"MTP (vocab {'63,168' if g('DRAFT_VOCAB', '1') == '1' else 'full'}), n-gram {ngram}, "
                    f"verify T 4 / {g('VERIFY_T', '8')}"),

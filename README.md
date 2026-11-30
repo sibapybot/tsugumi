@@ -173,6 +173,7 @@ TSUGUMIサーバーが起動時に読み取る環境変数
 |---|---|
 | `TSUGUMI_MODEL_DIR` / `TSUGUMI_CACHE_DIR` | モデルと変換済み重みの場所 (`tsugumi/paths.py`) |
 | `TSUGUMI_API_KEY` | APIにアクセスする際に利用するAPIキー。デフォルトでは未設定です。 |
+| `TSUGUMI_LATE_BFP8=8` | 最後の 8 層の重みを全部 bfp8 にする (既定 0 = 全部 bfp4 で最速)。bf16 との KL が約 2 割減り (ja 0.072→0.053、en 0.060→0.047、code 0.084→0.069)、デコードの 1 ステップは約 7% 遅く (P150A で 47.8→51.2 ms)、DRAM を約 1.7GB 多く使う。`TSUGUMI_PREC_SET="mlp_down@56-63=bfp8 ..."` で層・グループごとに指定もできる |
 | `TSUGUMI_KV_DTYPE=bf16` | KV キャッシュを bf16 にする (既定 bfp8。bf16 では max_seq 155,648 まで) |
 | `TSUGUMI_BATCH` | 同時に処理するリクエストの数 (レーン数、1〜8)。既定 1 (1 リクエストずつ)。レーン 1 つにつき DRAM 約 0.6 GiB |
 | `TSUGUMI_PREFILL_SLICE` | バッチのモードで、新しいプロンプトの prefill 中に他のレーンのステップを挟む間隔 (秒、既定 0.15) |

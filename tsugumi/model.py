@@ -80,10 +80,20 @@ class Precision:
     def __getitem__(self, k):
         return self.DT[self.d[k]]
 
-    def layer(self, i):
-        """The dtypes of decoder layer i (the per-layer overrides applied)."""
+    # TSUGUMI_LATE_BFP8=N: every matrix of the last N decoder layers in bfp8 (default 0 = all bfp4, the fastest).
+    # The late layers matter most for quality: with N=8 the KL to the bf16 model drops by about 20 % (ja 0.072 -> 0.053,
+    # en 0.060 -> 0.047, code 0.084 -> 0.069) for a 7 % slower decode step (47.8 -> 51.2 ms on a P150A) and ~1.7 GB more
+    # DRAM (scripts/eval_ppl.py / ref_ppl.py / bench_prec_step.py). Explicit group@layers overrides take precedence.
+    LATE_GROUPS = ("mlp_gu", "mlp_down", "gdn_in", "gdn_out", "attn_qkvg", "attn_o")
+
+    def layer(self, i, n_layers=64):
+        """The dtypes of decoder layer i (TSUGUMI_LATE_BFP8, then the per-layer overrides applied)."""
+        late = int(env("LATE_BFP8", "0"))
         p = Precision.__new__(Precision)
-        p.d = {**self.d, **self.per.get(i, {})}
+        p.d = dict(self.d)
+        if late and i >= n_layers - late:
+            p.d.update({g: "bfp8" for g in self.LATE_GROUPS})
+        p.d.update(self.per.get(i, {}))
         p.per = {}
         return p
 
@@ -368,7 +378,7 @@ class Qwen35Engine:
         for i, lt in enumerate(self.layer_types):
             p = f"{LM_PREFIX}layers.{i}."
             c = os.path.join(cache_dir, f"L{i}")
-            lp = prec.layer(i)
+            lp = prec.layer(i, len(self.layer_types))
             L = dict(type=lt, in_norm=norm_w(p + "input_layernorm.weight"),
                      post_norm=norm_w(p + "post_attention_layernorm.weight"))
             if lt == "linear_attention":
